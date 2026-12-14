@@ -63,12 +63,14 @@ class HERReplayBuffer(TensorDictReplayBuffer):
     ``"terminated"`` / ``"truncated"``.
 
     .. note::
-        Episode-boundary detection currently assumes a 1D storage. If the
-        buffer is full and a trajectory spans the wrap-around point, the
-        write cursor is treated as a synthetic episode boundary, so goals
-        will not be sampled across the wrap. ``nonzero()`` on the done
-        signal is a CPU/GPU sync that breaks ``torch.compile`` graphs;
-        there is no efficient way around this for sparse boundary detection.
+        Episode-boundary detection currently assumes a 1D storage. A full
+        buffer is read as a ring, so an episode running from the last row into
+        row 0 is kept whole. The write cursor is a synthetic boundary between
+        the newest and the oldest data; when it is unknown (for instance right
+        after :meth:`loads`), the last row is the boundary instead.
+        ``nonzero()`` on the done signal is a CPU/GPU sync that breaks
+        ``torch.compile`` graphs; there is no efficient way around this for
+        sparse boundary detection.
 
     Args:
         reward_fn (Callable[[TensorDictBase], Tensor]): receives a tensordict
@@ -252,23 +254,23 @@ class HERReplayBuffer(TensorDictReplayBuffer):
         if is_full:
             # When the storage has wrapped around, the write cursor delimits
             # the last in-progress trajectory. Treat it as a synthetic
-            # boundary so goal sampling does not cross the wrap.
+            # boundary so goals do not cross the write head. Without a cursor,
+            # keep the two ends of the storage apart.
             cursor = getattr(storage, "_last_cursor", None)
             cursor_idx = _resolve_cursor(cursor)
-            if cursor_idx is not None:
-                cursor_idx = cursor_idx % n
-                if cursor_idx not in episode_ends.tolist():
-                    episode_ends = torch.cat(
-                        [
-                            episode_ends,
-                            torch.tensor(
-                                [cursor_idx],
-                                dtype=episode_ends.dtype,
-                                device=episode_ends.device,
-                            ),
-                        ]
-                    )
-                    episode_ends, _ = torch.sort(episode_ends)
+            cursor_idx = n - 1 if cursor_idx is None else cursor_idx % n
+            if cursor_idx not in episode_ends.tolist():
+                episode_ends = torch.cat(
+                    [
+                        episode_ends,
+                        torch.tensor(
+                            [cursor_idx],
+                            dtype=episode_ends.dtype,
+                            device=episode_ends.device,
+                        ),
+                    ]
+                )
+                episode_ends, _ = torch.sort(episode_ends)
         else:
             # Bound the last (possibly partial) episode at n-1.
             if len(episode_ends) == 0 or int(episode_ends[-1]) != n - 1:
@@ -290,19 +292,17 @@ class HERReplayBuffer(TensorDictReplayBuffer):
         self,
         idx: torch.Tensor,
         episode_ends: torch.Tensor,
+        storage_len: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Both idx and episode_ends live on CPU (see _build_episode_cache).
         idx_cpu = idx.to(episode_ends.device)
-        ep_end_pos = torch.searchsorted(episode_ends, idx_cpu, right=False).clamp(
-            max=len(episode_ends) - 1
-        )
-        ep_end = episode_ends[ep_end_pos]
-        prev_pos = (ep_end_pos - 1).clamp(min=0)
-        ep_start = torch.where(
-            ep_end_pos == 0,
-            torch.zeros_like(ep_end),
-            episode_ends[prev_pos] + 1,
-        )
+        # The storage is a ring: without a boundary on its last row, an episode
+        # continues at row 0. Bounds are expressed around ``idx``, so they can
+        # fall outside [0, storage_len) and goal indices must be taken modulo it.
+        pos = torch.searchsorted(episode_ends, idx_cpu, right=False)
+        num_ends = len(episode_ends)
+        ep_end = episode_ends[pos % num_ends] + storage_len * (pos == num_ends)
+        ep_start = episode_ends[(pos - 1) % num_ends] + 1 - storage_len * (pos == 0)
         return ep_start, ep_end
 
     def _sample_goal_indices(
@@ -381,9 +381,13 @@ class HERReplayBuffer(TensorDictReplayBuffer):
             return data, info
 
         storage_idx = idx[:n_her]
-        ep_starts, ep_ends = self._get_episode_range(storage_idx, episode_ends)
-        goal_src_idx = self._sample_goal_indices(
-            storage_idx, ep_starts, ep_ends, len(self._storage)
+        storage_len = len(self._storage)
+        ep_starts, ep_ends = self._get_episode_range(
+            storage_idx, episode_ends, storage_len
+        )
+        goal_src_idx = (
+            self._sample_goal_indices(storage_idx, ep_starts, ep_ends, storage_len)
+            % storage_len
         )
 
         goal_src_tds = self._storage.get(goal_src_idx)

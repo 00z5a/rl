@@ -365,6 +365,98 @@ class TestHERReplayBuffer:
             assert (goal_step_ids >= 0).all()
             assert (goal_step_ids <= n - 1).all()
 
+    @pytest.mark.parametrize(
+        "strategy, goal_steps",
+        [
+            ("future", {0: {0, 1, 2, 3}, 1: {1, 2, 3}, 2: {2, 3}, 3: {3}}),
+            ("final", dict.fromkeys(range(4), {3})),
+            ("episode", dict.fromkeys(range(4), {0, 1, 2, 3})),
+        ],
+    )
+    @pytest.mark.parametrize("extend", [False, True])
+    def test_episode_across_storage_wrap(self, strategy, goal_steps, extend):
+        """An episode that continues from the last storage slot to the first one."""
+        from torchrl.data import HERReplayBuffer, LazyTensorStorage
+
+        # Three 4-step episodes in 10 slots: the last one sits in slots 8, 9, 0, 1.
+        # achieved_goal holds (episode, step), so each goal names its source.
+        episode, step = torch.arange(12) // 4, torch.arange(12) % 4
+        ids = torch.stack([episode, step], -1).float()
+        data = TensorDict(
+            {
+                "achieved_goal": ids,
+                "desired_goal": torch.zeros_like(ids),
+                "next": {
+                    "reward": torch.zeros(12, 1),
+                    "done": (step == 3).unsqueeze(-1),
+                },
+            },
+            batch_size=[12],
+        )
+        rb = HERReplayBuffer(
+            reward_fn=self._sparse_reward_fn,
+            storage=LazyTensorStorage(10),
+            batch_size=1000,
+            her_ratio=1.0,
+            strategy=strategy,
+        )
+        if extend:
+            rb.extend(data[:8])
+            rb.extend(data[8:])
+        else:
+            for transition in data:
+                rb.add(transition)
+
+        torch.manual_seed(0)
+        batch = rb.sample()
+        seen = {t: set() for t in range(4)}
+        for (ep, t), goal in zip(
+            batch["achieved_goal"].long().tolist(),
+            batch["desired_goal"].long().tolist(),
+        ):
+            if ep == 2:
+                seen[t].add(tuple(goal))
+        assert seen == {t: {(2, g) for g in goal_steps[t]} for t in range(4)}
+
+    @pytest.mark.parametrize("strategy", ["future", "final", "episode"])
+    def test_unfinished_episode_in_reloaded_full_storage(self, tmp_path, strategy):
+        """A reloaded storage has no write cursor: its two ends stay apart."""
+        from torchrl.data import HERReplayBuffer, LazyTensorStorage
+
+        # Two 4-step episodes, then 2 steps of a third one: exactly 10 slots.
+        episode, step = torch.arange(10) // 4, torch.arange(10) % 4
+        ids = torch.stack([episode, step], -1).float()
+        data = TensorDict(
+            {
+                "achieved_goal": ids,
+                "desired_goal": torch.zeros_like(ids),
+                "next": {
+                    "reward": torch.zeros(10, 1),
+                    "done": (step == 3).unsqueeze(-1),
+                },
+            },
+            batch_size=[10],
+        )
+
+        def make_rb():
+            return HERReplayBuffer(
+                reward_fn=self._sparse_reward_fn,
+                storage=LazyTensorStorage(10),
+                batch_size=1000,
+                her_ratio=1.0,
+                strategy=strategy,
+            )
+
+        written = make_rb()
+        written.extend(data)
+        written.dumps(tmp_path)
+        rb = make_rb()
+        rb.loads(tmp_path)
+
+        torch.manual_seed(0)
+        batch = rb.sample()
+        assert (batch["desired_goal"][:, 0] == batch["achieved_goal"][:, 0]).all()
+
     # ------------------------------------------------------------------
     # her_ratio=1.0 — full batch relabeled
     # ------------------------------------------------------------------
