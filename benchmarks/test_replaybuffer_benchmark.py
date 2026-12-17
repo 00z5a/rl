@@ -372,6 +372,49 @@ def test_slice_sampler_boundary_query_benchmark(
     benchmark(sampler._get_stop_and_length, rb.storage)
 
 
+@pytest.mark.parametrize("ndim", [1, 2])
+def test_prioritized_slice_sampler_clipped_sample(benchmark, ndim):
+    # With strict_length=False, every slice is clipped at the next episode end
+    # in its lane, among about 25k episode ends.
+    device = _replay_boundary_device()
+    size = 1_000_000
+    num_slices = 256
+    shape = [size] if ndim == 1 else [size // 8, 8]
+    done = (
+        torch.rand(
+            *shape,
+            1,
+            device=device,
+            generator=torch.Generator(device=device).manual_seed(0),
+        )
+        < 1 / 40
+    )
+    done[-1] = True
+    rb = TensorDictReplayBuffer(
+        storage=LazyTensorStorage(size, ndim=ndim, device=device),
+        sampler=PrioritizedSliceSampler(
+            max_capacity=size,
+            alpha=0.7,
+            beta=0.9,
+            num_slices=num_slices,
+            end_key=("next", "done"),
+            strict_length=False,
+            cache_values=True,
+        ),
+        batch_size=num_slices * 64,
+        dim_extend=0,
+    )
+    rb.extend(TensorDict({("next", "done"): done}, shape, device=device))
+    rb.sample()
+
+    def sample_replay_buffer():
+        rb.sample()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    benchmark(sample_replay_buffer)
+
+
 @pytest.mark.parametrize(
     "cache_state",
     [

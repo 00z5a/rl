@@ -18,6 +18,61 @@ from .prioritized import PrioritizedSampler
 from .slice import SliceSampler
 
 
+def _steps_to_next_stop(
+    stop_idx: torch.Tensor,
+    starts: torch.Tensor,
+    *,
+    time_length: int,
+    lane_shape: torch.Size,
+) -> torch.Tensor:
+    """Return how many steps each start is from the next stop in its lane.
+
+    ``stop_idx`` has shape ``[M, X]`` and ``starts`` has shape ``[N, X]``. The
+    first coordinate is time, wrapped modulo ``time_length``, and the other
+    coordinates select the lane. A start whose lane has no stop gets one step
+    more than the largest wrapped distance from any stop to any start.
+
+    This finds the next stop with a binary search, which costs
+    ``O((M + N) log M)`` instead of comparing every stop with every start.
+    """
+    stop_time = stop_idx[:, 0] % time_length
+    start_time = starts[:, 0] % time_length
+    stop_lane = torch.zeros_like(stop_time)
+    start_lane = torch.zeros_like(start_time)
+    for dim, size in enumerate(lane_shape, start=1):
+        stop_lane = stop_lane * size + stop_idx[:, dim]
+        start_lane = start_lane * size + starts[:, dim]
+
+    # Sort the stops by lane, then by time, so that each lane is a contiguous
+    # run and the next stop in a lane is found by one search.
+    stop_key = (stop_lane * time_length + stop_time).sort().values
+    start_key = start_lane * time_length + start_time
+    last = stop_key.numel() - 1
+    pos = torch.searchsorted(stop_key, start_key)
+    next_key = stop_key[pos.clamp_max(last)]
+    has_next = (pos <= last) & (next_key // time_length == start_lane)
+    # No stop after the start: wrap around to the first stop of the lane.
+    first_pos = torch.searchsorted(stop_key, start_lane * time_length)
+    first_key = stop_key[first_pos.clamp_max(last)]
+    has_first = (first_pos <= last) & (first_key // time_length == start_lane)
+
+    # Largest wrapped distance from any stop, in any lane, to any start: the
+    # stop just before each start, or the last stop when none precedes it.
+    all_stop_time = stop_time.sort().values
+    num_before = torch.searchsorted(all_stop_time, start_time)
+    largest = torch.where(
+        num_before > 0,
+        all_stop_time[(num_before - 1).clamp_min(0)] - start_time + time_length,
+        all_stop_time[-1] - start_time,
+    ).max()
+
+    return torch.where(
+        has_next,
+        next_key - start_key,
+        torch.where(has_first, first_key - start_key + time_length, largest + 1),
+    )
+
+
 class PrioritizedSliceSampler(SliceSampler, PrioritizedSampler):
     r"""Samples slices of data along the first dimension, given start and stop signals, using prioritized sampling.
 
@@ -410,16 +465,12 @@ class PrioritizedSliceSampler(SliceSampler, PrioritizedSampler):
                 starts_tensor = torch.stack(list(starts), dim=-1).to(stop_idx.device)
             else:
                 starts_tensor = starts.unsqueeze(1).to(stop_idx.device)
-            # Find the stop that comes after the start index
-            # say start_tensor has shape [N, X] and stop_idx has shape [M, X]
-            # diff will have shape [M, N, X]
-            diff = stop_idx.unsqueeze(1) - starts_tensor.unsqueeze(0)
-            # filter out all items that don't belong to the same dim in the storage
-            mask = (diff[:, :, 1:] != 0).any(-1)
-            diff = diff[:, :, 0] % storage._len_along_dim0
-            diff[mask] = diff.max() + 1
-            # Take the arg min along dim 0 (thereby reducing dim M)
-            steps_to_stop = diff.min(dim=0).values
+            steps_to_stop = _steps_to_next_stop(
+                stop_idx,
+                starts_tensor,
+                time_length=storage._len_along_dim0,
+                lane_shape=storage.shape[1:],
+            )
             seq_length = (steps_to_stop + 1).clamp_max(seq_length)
             if (seq_length <= 0).any():
                 raise RuntimeError(

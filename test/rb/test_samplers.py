@@ -1784,6 +1784,50 @@ class TestSamplers:
         rb.extend(data, update_priority=False)
         assert not rb.sampler._cache
 
+    def test_slice_sampler_prioritized_ndim2_lanes_end_independently(self):
+        # Episodes end at different steps in the two lanes, so a slice that is
+        # clipped at the end of its episode must find the end in its own lane.
+        torch.manual_seed(0)
+        time, slice_len = 40, 8
+        done = torch.zeros(2, time, 1, dtype=torch.bool)
+        done[0, 4::5] = True
+        done[1, 12::13] = True
+        done[:, -1] = True
+        episode = torch.cat(
+            [torch.zeros(2, 1, dtype=torch.long), done[:, :-1, 0].long().cumsum(1)],
+            1,
+        )
+        data = TensorDict(
+            {
+                "done": done,
+                "episode": episode + torch.tensor([[0], [100]]),
+                "time": torch.arange(time).expand(2, time),
+            },
+            [2, time],
+        )
+        rb = TensorDictReplayBuffer(
+            storage=LazyTensorStorage(data.numel(), ndim=2),
+            sampler=PrioritizedSliceSampler(
+                max_capacity=data.numel(),
+                alpha=1.0,
+                beta=1.0,
+                end_key="done",
+                slice_len=slice_len,
+                strict_length=False,
+            ),
+            batch_size=slice_len * 16,
+        )
+        rb.extend(data)
+        for _ in range(20):
+            sample = rb.sample()
+            slice_ends = sample["next", "truncated"].squeeze(-1).nonzero().squeeze(-1)
+            slice_starts = torch.cat([slice_ends.new_zeros(1), slice_ends[:-1] + 1])
+            for start, end in zip(slice_starts.tolist(), slice_ends.tolist()):
+                piece = sample[start : end + 1]
+                assert (piece["episode"] == piece["episode"][0]).all()
+                assert (piece["time"].diff() == 1).all()
+                assert piece.numel() == slice_len or piece["done"][-1].item()
+
     @pytest.mark.parametrize("ndim", [1, 2])
     @pytest.mark.parametrize("strict_length", [True, False])
     @pytest.mark.parametrize("circ", [False, True])
