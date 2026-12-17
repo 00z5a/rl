@@ -688,24 +688,9 @@ class SliceSampler(Sampler):
     def _end_to_start_stop(self, end, length):
         return _end_to_start_stop(end=end, length=length, device=self._gpu_device)
 
-    def _start_to_end(self, st: torch.Tensor, length: int):
-
-        arange = torch.arange(length, device=st.device, dtype=st.dtype)
-        ndims = st.shape[-1] - 1 if st.ndim else 0
-        if ndims:
-            arange = torch.stack([arange] + [torch.zeros_like(arange)] * ndims, -1)
-        else:
-            arange = arange.unsqueeze(-1)
-        if st.shape != arange.shape:
-            # we do this to make sure that we're not broadcasting the start
-            # wrong as a tensor with shape [N] can't be expanded to [N, 1]
-            # without getting an error
-            st = st.expand_as(arange)
-        return arange + st
-
     def _tensor_slices_from_startend(self, seq_length, start, storage_length):
-        # start is a 2d tensor resulting from nonzero()
-        # seq_length is a 1d tensor indicating the desired length of each sequence
+        # start is a [N, ndim] tensor of slice starts ([N] for 1-D storage)
+        # seq_length is an int or a [N] tensor with the length of each slice
 
         if isinstance(seq_length, int):
             arange = torch.arange(seq_length, device=start.device, dtype=start.dtype)
@@ -731,12 +716,24 @@ class SliceSampler(Sampler):
             result = (start_expanded + arange_expanded).flatten(0, 1)
 
         else:
-            # when padding is needed
-            result = torch.cat(
-                [
-                    self._start_to_end(_start, _seq_len)
-                    for _start, _seq_len in zip(start, seq_length)
-                ]
+            # Slices have different lengths (e.g. strict_length=False): repeat
+            # each start once per step of its slice and add the step offset to
+            # the first coordinate, rather than building each slice separately.
+            if start.ndim == 1:
+                start = start.unsqueeze(-1)
+            # The prioritized slice sampler computes seq_length on the storage
+            # device, which can differ from the device of the sampled starts.
+            seq_length = seq_length.to(start.device)
+            # Read the total once so that neither repeat_interleave has to
+            # synchronize to find its output size.
+            total = int(seq_length.sum())
+            result = start.repeat_interleave(seq_length, dim=0, output_size=total)
+            slice_offsets = (seq_length.cumsum(0) - seq_length).repeat_interleave(
+                seq_length, output_size=total
+            )
+            result[:, 0] += (
+                torch.arange(result.shape[0], device=start.device, dtype=start.dtype)
+                - slice_offsets
             )
         result[:, 0] = result[:, 0] % storage_length
         return result

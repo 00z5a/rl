@@ -480,6 +480,51 @@ def test_slice_sampler_sample(benchmark, size, layout, cache_state, output_layou
         )
 
 
+@pytest.mark.parametrize("prioritized", [False, True])
+def test_slice_sampler_sample_variable_length(benchmark, prioritized):
+    # Some episodes are shorter than the slices, so with strict_length=False
+    # slices are clipped to their episode and have different lengths.
+    device = _replay_boundary_device()
+    size = 100_000
+    num_slices = 256
+    done = (
+        torch.rand(
+            size,
+            1,
+            device=device,
+            generator=torch.Generator(device=device).manual_seed(0),
+        )
+        < 1 / 40
+    )
+    done[-1] = True
+    sampler_kwargs = {
+        "num_slices": num_slices,
+        "end_key": ("next", "done"),
+        "strict_length": False,
+        "cache_values": True,
+    }
+    if prioritized:
+        sampler = PrioritizedSliceSampler(
+            max_capacity=size, alpha=0.7, beta=0.9, **sampler_kwargs
+        )
+    else:
+        sampler = SliceSampler(**sampler_kwargs)
+    rb = TensorDictReplayBuffer(
+        storage=LazyTensorStorage(size, device=device),
+        sampler=sampler,
+        batch_size=num_slices * 64,
+    )
+    rb.extend(TensorDict({("next", "done"): done}, [size], device=device))
+    rb.sample()
+
+    def sample_replay_buffer():
+        rb.sample()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    benchmark(sample_replay_buffer)
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_replay_boundary_kernel_benchmark(benchmark, compiled):
     device = _replay_boundary_device()
